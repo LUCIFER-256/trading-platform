@@ -1,7 +1,8 @@
 import { canonicalDecimal, canonicalUnsignedInteger, eventAtUsFromRfc3339, type NormalizedHeartbeat, type NormalizedMatch, type NormalizedTicker } from "../../../../packages/market-data/src/normalization";
 
 export const MAX_FRAME_PAYLOAD_BYTES = 65_536;
-export type ParsedProviderMessage = NormalizedTicker | NormalizedMatch | NormalizedHeartbeat;
+export interface IgnoredLastMatch { readonly kind: "last_match"; readonly symbol: string }
+export type ParsedProviderMessage = NormalizedTicker | NormalizedMatch | NormalizedHeartbeat | IgnoredLastMatch;
 export type ParseResult = { readonly ok: true; readonly value: ParsedProviderMessage } | { readonly ok: false; readonly reason: "MALFORMED" | "NONFINITE" | "PAYLOAD_TOO_LARGE"; readonly source?: string };
 
 type JsonObject = Record<string, unknown>;
@@ -30,6 +31,12 @@ export function parseCoinbaseFrame(frame: string): ParseResult {
     });
   } catch {
     return { ok: false, reason: "MALFORMED" };
+  }
+  const lastMatchCandidate = object(parsed);
+  if (lastMatchCandidate?.type === "last_match") {
+    const lastMatchSymbol = string(lastMatchCandidate.product_id);
+    if (lastMatchSymbol === undefined) return { ok: false, reason: "MALFORMED" };
+    return { ok: true, value: { kind: "last_match", symbol: lastMatchSymbol } };
   }
   const rootDecimalNumberSource = decimalNumberSources.find((entry) => entry.holder === parsed);
   if (rootDecimalNumberSource !== undefined) return { ok: false, reason: "MALFORMED", source: rootDecimalNumberSource.source };

@@ -246,6 +246,7 @@ export class CoinbaseSession {
     this.value.circuit.productAssertionsPassed();
     const connection = ++this.connection;
     this.heartbeats.clear();
+    this.value.circuit.resetMalformedWindow();
     this.terminal = false;
     try {
       this.value.transport.open(this.value.endpoint, {
@@ -330,7 +331,10 @@ export class CoinbaseSession {
     const parsed = parseCoinbaseFrame(frame);
     if (!parsed.ok) {
       this.value.quality.reject(this.value.providerId, null, parsed.reason);
-      if (this.value.circuit.malformedPayload()) this.closeForCircuit();
+      if (this.value.circuit.malformedPayload()) {
+        this.value.quality.reject(this.value.providerId, null, "MALFORMED_PAYLOAD_THRESHOLD");
+        this.closeForCircuit();
+      }
       return;
     }
     const known = this.value.instruments.find(
@@ -348,6 +352,7 @@ export class CoinbaseSession {
       );
       return;
     }
+    if (parsed.value.kind === "last_match") return;
     if (parsed.value.kind === "heartbeat") {
       this.observeHeartbeat(item.instrumentId);
       const prior = this.matches.get(item.instrumentId);
@@ -490,7 +495,7 @@ export class CoinbaseSession {
           newBaseAvailability: "UNAVAILABLE_PERSISTENCE",
           reasonCode: reason,
         })
-        .catch(() => this.record(null, "PERSISTENCE"));
+        .catch(() => this.record(null, "TRANSITION_FAILED"));
     }
     // This is the sole reconnect schedule for a persistence-recovery episode.
     this.closeForCircuit();

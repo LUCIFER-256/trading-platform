@@ -64,6 +64,7 @@ export class ProviderCircuit {
   }
   public markHumanHalted(instrumentId: string): void { this.humanHalted.add(instrumentId); this.maybeSettle(); }
   public connectionFailed(reason = "CONNECTION_FAILED"): void { this.recordFailure(reason); }
+  public resetMalformedWindow(): void { this.malformedAt.length = 0; }
   public malformedPayload(): boolean {
     this.recordInWindow(this.malformedAt, 60_000);
     if (this.malformedAt.length !== 3) return false;

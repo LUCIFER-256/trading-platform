@@ -373,6 +373,30 @@ async function humanHaltDuringReadinessUnblocksSettle(): Promise<void> {
   passed("humanHaltDuringReadinessUnblocksSettle");
 }
 
+async function circuitResetMalformedWindowClearsOnlyTheMalformedWindow(): Promise<void> {
+  const value = setup();
+  value.circuit.malformedPayload();
+  value.circuit.malformedPayload();
+  value.circuit.resetMalformedWindow();
+  value.circuit.malformedPayload();
+  assert(value.events.length === 0, "Two rejects, a reset and one more reject do not trigger the threshold.");
+  value.circuit.malformedPayload();
+  value.circuit.malformedPayload();
+  assert(
+    JSON.stringify(value.events) === JSON.stringify(["failure:MALFORMED_PAYLOAD_THRESHOLD", "reconnect"]),
+    "Three rejects after a reset still trigger the threshold once.",
+  );
+  const failing = setup();
+  for (const at of [0, 1_000, 3_000, 7_000]) { failing.clock.now = at; failing.circuit.connectionFailed(); }
+  failing.circuit.resetMalformedWindow();
+  failing.clock.now = 15_000;
+  failing.circuit.connectionFailed();
+  assert(
+    failing.circuit.state() === "OPEN",
+    "A malformed-window reset leaves the circuit failure window intact, so the fifth failure still opens.",
+  );
+  console.log("circuitResetMalformedWindowClearsOnlyTheMalformedWindow");
+}
 void (async () => {
   await heartbeatAheadSettlesBeforeReconnect();
   await heartbeatAheadFourHeartbeatsAcross2500msRebaselines();
@@ -394,4 +418,5 @@ void (async () => {
   await circuitParametersAgreeAcrossEnabledPolicies();
   await ordinaryRejectsAndIdempotencyConflictNeverCountAsFailedAttempts();
   await humanHaltDuringReadinessUnblocksSettle();
+  await circuitResetMalformedWindowClearsOnlyTheMalformedWindow();
 })();

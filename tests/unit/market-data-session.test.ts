@@ -1098,6 +1098,313 @@ async function sessionProductAssertionsPassedLetsHalfOpenSettleToClosed(): Promi
   );
   passed("sessionProductAssertionsPassedLetsHalfOpenSettleToClosed");
 }
+function lastMatch(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    type: "last_match",
+    product_id: "BTC-USD",
+    sequence: 3,
+    trade_id: 7,
+    time: "1970-01-01T00:00:00.000000Z",
+    price: "1.00",
+    size: "1.00",
+    side: "buy",
+    maker_order_id: "invented-maker",
+    taker_order_id: "invented-taker",
+    ...overrides,
+  };
+}
+function logReasons(value: { logs: unknown[] }): string[] {
+  return value.logs.map((record) => (record as { reason: string }).reason);
+}
+function closeCount(value: { wire: FakeWire }): number {
+  return value.wire.calls.filter((call) => call === "close").length;
+}
+function thresholdFailures(value: { events: CircuitRelayEvent[] }): number {
+  return value.events.filter(
+    (event) =>
+      event.type === "failedAttempt" &&
+      event.reason === "MALFORMED_PAYLOAD_THRESHOLD",
+  ).length;
+}
+function bucketCounts(value: { quality: QualityAggregator }): string {
+  return JSON.stringify(
+    value.quality
+      .pending()
+      .map((bucket) => `${bucket.reasonCode}|${bucket.instrumentId}|${bucket.count}`)
+      .sort(),
+  );
+}
+async function sessionLastMatchIsNotRejectedAndNotCounted(): Promise<void> {
+  const value = setup();
+  await value.session.connect();
+  const logsBefore = value.logs.length;
+  value.wire.frame(lastMatch());
+  value.wire.frame({ type: "last_match", product_id: "BTC-USD" });
+  await turns();
+  assert(
+    value.quality.pending().length === 0,
+    "A last_match frame creates no quality bucket.",
+  );
+  assert(
+    value.logs.length === logsBefore,
+    "A last_match frame writes no log line.",
+  );
+  value.wire.frame({ nope: true });
+  value.wire.frame({ nope: true });
+  await turns();
+  assert(
+    closeCount(value) === 0 && thresholdFailures(value) === 0,
+    "Two last_match frames plus two malformed frames do not reach the threshold.",
+  );
+  const run = setup();
+  await run.session.connect();
+  for (let index = 0; index < 3; index += 1) {
+    run.wire.frame(lastMatch());
+    await turns();
+  }
+  assert(
+    closeCount(run) === 0 &&
+      thresholdFailures(run) === 0 &&
+      run.quality.pending().length === 0,
+    "Three last_match frames in a row fire no threshold, no reconnect and no bucket.",
+  );
+  passed("sessionLastMatchIsNotRejectedAndNotCounted");
+}
+async function sessionLastMatchLeavesAllStateUntouched(): Promise<void> {
+  const timer = setup();
+  await timer.session.connect();
+  timer.wire.frame({ type: "subscriptions" });
+  await turns();
+  const callsBefore = timer.port.calls.length;
+  timer.scheduler.advanceTo(4900);
+  timer.wire.frame(lastMatch({ trade_id: 900000 }));
+  await turns();
+  assert(
+    timer.port.calls.length === callsBefore &&
+      timer.quality.pending().length === 0,
+    "A last_match frame causes no persistence call and no quality entry.",
+  );
+  timer.scheduler.advanceTo(5000);
+  await turns(8);
+  assert(
+    timer.events.some(
+      (event) =>
+        event.type === "recovery" && event.reason === "HEARTBEAT_TIMEOUT",
+    ),
+    "A last_match frame does not re-arm the 5,000 ms heartbeat timeout.",
+  );
+  const summary = setup();
+  await summary.session.connect();
+  summary.wire.frame({ type: "subscriptions" });
+  for (const at of [0, 30000, 60000, 61000]) {
+    summary.clock.now = at;
+    summary.wire.frame(lastMatch());
+    await turns();
+  }
+  assert(
+    summary.summaries.length === 0,
+    "last_match frames feed no heartbeat summary window.",
+  );
+  const baseline = setup();
+  await baseline.session.connect();
+  baseline.wire.frame({ type: "subscriptions" });
+  baseline.wire.frame(lastMatch({ trade_id: 900000 }));
+  baseline.wire.frame(match(1));
+  baseline.wire.frame(match(2));
+  baseline.wire.frame(ticker());
+  await turns(8);
+  assert(
+    baseline.quality.pending().length === 0,
+    "A last_match trade id does not become the match or ticker continuity baseline.",
+  );
+  assert(
+    baseline.port.calls.filter((call) => call.startsWith("append:")).length === 1,
+    "Only the real ticker is written; last_match writes nothing.",
+  );
+  const half = setup();
+  for (let index = 0; index < 5; index += 1) {
+    half.circuit.connectionFailed("NETWORK");
+  }
+  half.scheduler.advanceTo(30000);
+  const connecting = half.session.connect();
+  await turns();
+  half.scheduler.advanceTo(30100);
+  await connecting;
+  half.wire.frame({ type: "subscriptions" });
+  await turns();
+  assert(half.circuit.state() === "HALF_OPEN", "Setup reaches HALF_OPEN.");
+  for (let index = 0; index < 3; index += 1) half.wire.frame(lastMatch());
+  await turns(8);
+  assert(
+    half.circuit.state() === "HALF_OPEN" &&
+      !half.port.calls.some((call) => call.startsWith("append:")),
+    "A last_match in HALF_OPEN adds no ready ticker and does not settle the circuit.",
+  );
+  half.wire.frame(ticker({ time: "1970-01-01T00:00:30.000000Z" }));
+  await turns(8);
+  assert(
+    half.circuit.state() === "SETTLING",
+    "Control: a real ticker still moves HALF_OPEN to SETTLING.",
+  );
+  for (const at of [30100, 31100, 32100]) {
+    half.clock.now = at;
+    half.wire.frame(heartbeat("BTC-USD", at, 0));
+    half.wire.frame(lastMatch());
+    await turns();
+  }
+  assert(
+    half.circuit.state() === "SETTLING",
+    "last_match frames in SETTLING are not settling heartbeats: three real heartbeats do not close the circuit.",
+  );
+  half.clock.now = 33100;
+  half.wire.frame(heartbeat("BTC-USD", 33100, 0));
+  await turns();
+  assert(
+    half.circuit.state() === "CLOSED",
+    "Control: the fourth real heartbeat closes the circuit.",
+  );
+  passed("sessionLastMatchLeavesAllStateUntouched");
+}
+async function sessionLastMatchForUnsubscribedProductIsDisabledOrUnmapped(): Promise<void> {
+  const value = setup();
+  await value.session.connect();
+  for (const product of ["ETH-USD", "XRP-USD", "ETH-USD"]) {
+    value.wire.frame(lastMatch({ product_id: product }));
+  }
+  await turns();
+  assert(
+    bucketCounts(value) === JSON.stringify(["DISABLED_OR_UNMAPPED|null|3"]),
+    "A last_match for a product that is not subscribed is a DISABLED_OR_UNMAPPED reject and never MALFORMED.",
+  );
+  assert(
+    closeCount(value) === 0 && thresholdFailures(value) === 0,
+    "Unsubscribed last_match frames never count toward the malformed threshold.",
+  );
+  passed("sessionLastMatchForUnsubscribedProductIsDisabledOrUnmapped");
+}
+async function sessionMalformedWindowDoesNotSpanConnections(): Promise<void> {
+  const value = setup();
+  await value.session.connect();
+  value.wire.frame({ nope: true });
+  value.wire.frame({ nope: true });
+  await turns();
+  value.wire.closed();
+  await turns();
+  value.scheduler.advanceTo(518);
+  await turns(8);
+  assert(Number(value.wire.opens) === 2, "Setup reconnects once.");
+  value.wire.frame({ nope: true });
+  await turns();
+  assert(
+    closeCount(value) === 0 && thresholdFailures(value) === 0,
+    "Two rejects on one connection and one on the next do not trigger the threshold.",
+  );
+  value.wire.frame({ nope: true });
+  value.wire.frame({ nope: true });
+  await turns();
+  assert(
+    thresholdFailures(value) === 1,
+    "Three rejects on the new connection still trigger it once.",
+  );
+  passed("sessionMalformedWindowDoesNotSpanConnections");
+}
+async function sessionThreeRejectsInOneConnectionStillTrigger(): Promise<void> {
+  const value = setup();
+  await value.session.connect();
+  for (let index = 0; index < 3; index += 1) value.wire.frame({ nope: true });
+  await turns();
+  assert(
+    thresholdFailures(value) === 1 &&
+      closeCount(value) === 1 &&
+      value.events.filter((event) => event.type === "reconnect").length === 1,
+    "Three rejects on one connection give one threshold failure, one close and one reconnect request.",
+  );
+  value.wire.closed();
+  await turns();
+  value.scheduler.advanceTo(518);
+  await turns(8);
+  for (let index = 0; index < 3; index += 1) value.wire.frame({ nope: true });
+  await turns();
+  assert(
+    thresholdFailures(value) === 2,
+    "A second burst of three rejects on the next connection triggers again.",
+  );
+  passed("sessionThreeRejectsInOneConnectionStillTrigger");
+}
+async function sessionThresholdRecordsExactlyOneThresholdBucketCount(): Promise<void> {
+  const value = setup();
+  await value.session.connect();
+  for (let index = 0; index < 3; index += 1) value.wire.frame({ nope: true });
+  await turns();
+  assert(
+    bucketCounts(value) ===
+      JSON.stringify(["MALFORMED_PAYLOAD_THRESHOLD|null|1", "MALFORMED|null|3"].sort()),
+    "One threshold records MALFORMED 3 and MALFORMED_PAYLOAD_THRESHOLD 1, both with a null instrument, and nothing else.",
+  );
+  value.wire.closed();
+  await turns();
+  value.scheduler.advanceTo(518);
+  await turns(8);
+  for (let index = 0; index < 3; index += 1) value.wire.frame({ nope: true });
+  await turns();
+  assert(
+    bucketCounts(value) ===
+      JSON.stringify(["MALFORMED_PAYLOAD_THRESHOLD|null|2", "MALFORMED|null|6"].sort()),
+    "A second threshold in the same minute makes the threshold count 2.",
+  );
+  passed("sessionThresholdRecordsExactlyOneThresholdBucketCount");
+}
+async function sessionNonThresholdRejectsRecordNoThresholdBucket(): Promise<void> {
+  const value = setup();
+  await value.session.connect();
+  value.wire.frame({ nope: true });
+  value.wire.frame({ nope: true });
+  await turns();
+  assert(
+    bucketCounts(value) === JSON.stringify(["MALFORMED|null|2"]),
+    "Two rejects record only the MALFORMED count and no threshold bucket.",
+  );
+  passed("sessionNonThresholdRejectsRecordNoThresholdBucket");
+}
+async function persistenceTimeoutRun(
+  throwTransition: boolean,
+): Promise<ReturnType<typeof setup>> {
+  const value = setup();
+  await value.session.connect();
+  value.port.throwTransition = throwTransition;
+  value.port.appendGate = new Promise<void>(() => undefined);
+  value.wire.frame(ticker());
+  await turns();
+  value.scheduler.advanceTo(1000);
+  await turns(8);
+  return value;
+}
+function reasonCount(value: { logs: unknown[] }, reason: string): number {
+  return logReasons(value).filter((entry) => entry === reason).length;
+}
+async function sessionTransitionFailureLogsTransitionFailedAndKeepsPersistenceEpisodeLine(): Promise<void> {
+  const failing = await persistenceTimeoutRun(true);
+  assert(
+    reasonCount(failing, "PERSISTENCE_TIMEOUT") === 1,
+    "The persistence timeout is logged once.",
+  );
+  assert(
+    reasonCount(failing, "TRANSITION_FAILED") === 1,
+    "A failed transition logs one TRANSITION_FAILED line.",
+  );
+  assert(
+    reasonCount(failing, "PERSISTENCE") === 1,
+    "The per-episode PERSISTENCE failed-attempt line stays, and the failed transition no longer reuses it.",
+  );
+  const healthy = await persistenceTimeoutRun(false);
+  assert(
+    reasonCount(healthy, "PERSISTENCE_TIMEOUT") === 1 &&
+      reasonCount(healthy, "TRANSITION_FAILED") === 0 &&
+      reasonCount(healthy, "PERSISTENCE") === 1,
+    "When the transition succeeds there is no TRANSITION_FAILED line and the episode line remains.",
+  );
+  passed("sessionTransitionFailureLogsTransitionFailedAndKeepsPersistenceEpisodeLine");
+}
 void (async () => {
   await sessionReconnectsInOrderRestThenSocketThenSubscribe();
   await sessionSubscribesToPublicChannelsOnly();
@@ -1136,4 +1443,12 @@ void (async () => {
   await sessionRestTransientFailureIsNotHalt();
   await sessionHumanHaltDuringHalfOpenUnblocksSettle();
   await sessionProductAssertionsPassedLetsHalfOpenSettleToClosed();
+  await sessionLastMatchIsNotRejectedAndNotCounted();
+  await sessionLastMatchLeavesAllStateUntouched();
+  await sessionLastMatchForUnsubscribedProductIsDisabledOrUnmapped();
+  await sessionMalformedWindowDoesNotSpanConnections();
+  await sessionThreeRejectsInOneConnectionStillTrigger();
+  await sessionThresholdRecordsExactlyOneThresholdBucketCount();
+  await sessionNonThresholdRejectsRecordNoThresholdBucket();
+  await sessionTransitionFailureLogsTransitionFailedAndKeepsPersistenceEpisodeLine();
 })();

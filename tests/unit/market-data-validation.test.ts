@@ -56,8 +56,54 @@ function quarantineStoresCandidatePriceSizeTradeAndEvent(): void { const candida
 function productAssertionFailureHalts(): void { const result = validateProductAssertion({ ...product, status: "offline" }, expected); assert(result.outcome === "HALT" && result.reason === "PRODUCT_ASSERTION_FAILURE", "Product assertion failure must halt."); passed("productAssertionFailureHalts"); }
 function nestedKeyCannotChangeTopLevelIdentifier(): void { const heartbeat = parseCoinbaseFrame(heartbeatFrame({ last_trade_id: 5, x: { last_trade_id: 7 } })); const tickerWithNestedSequence = parseCoinbaseFrame(replacement({ sequence: 5, x: { sequence: 7 } })); assert(heartbeat.ok && heartbeat.value.kind === "heartbeat" && heartbeat.value.lastTradeId === "5" && tickerWithNestedSequence.ok && tickerWithNestedSequence.value.kind === "ticker" && tickerWithNestedSequence.value.sequence === "5", "Nested numeric identifiers must not replace top-level sources."); passed("nestedKeyCannotChangeTopLevelIdentifier"); }
 
+const lastMatchFrame = {
+  type: "last_match", product_id: "BTC-USD", sequence: 3, trade_id: 7, time: "1970-01-01T00:00:00.000000Z",
+  price: "1.00", size: "1.00", side: "buy", maker_order_id: "invented-maker", taker_order_id: "invented-taker",
+};
+function adapterLastMatchParsesAsIgnoredWithSymbolOnly(): void {
+  const numericDecimals = { ...lastMatchFrame, price: 1.5, size: 2, last_size: 3, best_bid: 4, volume_24h: 5 };
+  for (const frame of [lastMatchFrame, { type: "last_match", product_id: "BTC-USD" }, numericDecimals]) {
+    const result = parseCoinbaseFrame(JSON.stringify(frame));
+    assert(result.ok && result.value.kind === "last_match", "A last_match frame parses as the ignored variant.");
+    assert(
+      JSON.stringify(Object.keys(result.value).sort()) === JSON.stringify(["kind", "symbol"]) && result.value.symbol === "BTC-USD",
+      "The ignored variant carries exactly kind and symbol, nothing from the payload.",
+    );
+  }
+  passed("adapterLastMatchParsesAsIgnoredWithSymbolOnly");
+}
+function adapterLastMatchWithoutStringProductIdIsMalformed(): void {
+  const withoutProduct: Record<string, unknown> = { ...lastMatchFrame };
+  delete withoutProduct.product_id;
+  const badProductIds: Record<string, unknown>[] = [{ ...lastMatchFrame, product_id: 7 }, { ...lastMatchFrame, product_id: null }];
+  badProductIds.push({ ...lastMatchFrame, product_id: ["BTC-USD"] }, { ...lastMatchFrame, product_id: {} });
+  for (const frame of [withoutProduct, ...badProductIds]) {
+    const result = parseCoinbaseFrame(JSON.stringify(frame));
+    assert(!result.ok && result.reason === "MALFORMED", "A last_match frame without a string product_id stays MALFORMED.");
+  }
+  passed("adapterLastMatchWithoutStringProductIdIsMalformed");
+}
+function adapterOtherUnsupportedTypesAndInvalidJsonStayMalformed(): void {
+  const types: unknown[] = [
+    "snapshot", "l2update", "error", "LAST_MATCH", "Last_Match", "last_match ", " last_match",
+    "lastmatch", "last-match", "last_matches", "last", "", 5, null,
+  ];
+  for (const type of types) {
+    const result = parseCoinbaseFrame(JSON.stringify({ ...lastMatchFrame, type }));
+    assert(!result.ok && result.reason === "MALFORMED", "Any other type, even with otherwise complete fields, stays MALFORMED.");
+  }
+  for (const raw of ["[]", "7", "null", "\"last_match\"", "{\"type\":\"last_match\"", "not json", ""]) {
+    const result = parseCoinbaseFrame(raw);
+    assert(!result.ok && result.reason === "MALFORMED", "Non-object and invalid JSON frames stay MALFORMED.");
+  }
+  passed("adapterOtherUnsupportedTypesAndInvalidJsonStayMalformed");
+}
+
 rejectsDecimalNumberTokensWithJsonParseContextSource(); rejectsUnsafeSequenceAndTradeIdNumber(); realShapedFramesWithNumericIdsParse(); acceptsStringIdsBeyondNumberMaxSafeInteger(); rejectsTimestampWithoutExactlySixFractionDigits(); maxPayloadRejectsOversizeFrame();
 rejectsMissingFields(); rejectsNonFinite(); rejectsNonPositive(); rejectsOffGrid(); rejectsFutureTimestamp(); rejectsExcessiveEventDelay(); rejectsEventRegression(); rejectsDuplicateTradeId(); exactSymbolMatchesAndCaseVariantRejects(); volume24hNullAndZeroAreAccepted(); numeric3818Boundaries(); eventAtMicrosecondRegression(); doesNotTreatTickerSequenceAsContiguous(); doesNotPrevalidateTickerAgainstMatches(); unmappedSymbolRejected(); disabledProviderMarketInstrumentOrMappingRejected();
 productAssertionRejectsTradingDisabled(); productAssertionAcceptsAbsentNullOrEmptyStatusMessage(); productAssertionRejectsNonEmptyOrNonStringStatusMessage(); productAssertionChecksIncrements();
 haltsOutOfOrderMatchTradeId(); haltsInSessionMatchGap(); haltsLockedOrCrossedQuote(); quarantinesPriceJump(); quarantineStoresCandidatePriceSizeTradeAndEvent(); productAssertionFailureHalts();
 nestedKeyCannotChangeTopLevelIdentifier();
+adapterLastMatchParsesAsIgnoredWithSymbolOnly();
+adapterLastMatchWithoutStringProductIdIsMalformed();
+adapterOtherUnsupportedTypesAndInvalidJsonStayMalformed();
