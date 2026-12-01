@@ -1,6 +1,6 @@
-# Market-data observation run (Sprint 5.4): procedure (revision 6)
+# Market-data observation run (Sprint 5.4): procedure (revision 7)
 
-Status: DRAFT for the user's approval. Revision 6 follows the completed run (ledger items 41 to 44) and changes only: the start script (the engine's last log lines were lost at a Ctrl-c because the log pipe was killed with it), a PostgreSQL check before every start, `grep -a` for logs that ended in a power cut, a stop test before the next real run, and the charger and provider notes. Revision 5 followed the first segments of the run (ledger item 41): it adds the start script, the sleep mask, the charger and one-engine checks, the accounting of uptime already done and a clean stop at the end. Nothing else changes. Nothing in this document connects anywhere by itself. Do not start the run until the user has approved this runbook in writing in the ledger.
+Status: DRAFT for the user's approval. Revision 7 follows the real-feed check of 2026-11-29 and the stop tests of 2026-12-01 (ledger items 50 and 51) and changes only: the start script now runs `tee` in its own session (`setsid tee`), because the old pipe form that was still installed on the user's host ran in the checks of 2026-11-29 and 2026-12-01 (Ctrl-c killed `tee` and the engine, which exited with code 1 and wrote no `signal` or `stopped` line), and because the revision 6 form (`trap '' INT` before `exec tee`) also failed in a dummy-engine test on the user's host (bash 5.3.15), while `setsid tee` passed it. The revision 6 script had never been written to the host: nothing in this runbook checked that, so revision 7 adds a check, the stop test wording, the log reason `TRANSITION_FAILED`, and the `market_data_quality_buckets` counts in the watching commands and the evidence list. Revision 6 followed the completed run (ledger items 41 to 44) and changes only: the start script (the engine's last log lines were lost at a Ctrl-c because the log pipe was killed with it), a PostgreSQL check before every start, `grep -a` for logs that ended in a power cut, a stop test before the next real run, and the charger and provider notes. Revision 5 followed the first segments of the run (ledger item 41): it adds the start script, the sleep mask, the charger and one-engine checks, the accounting of uptime already done and a clean stop at the end. Nothing else changes. Nothing in this document connects anywhere by itself. Do not start the run until the user has approved this runbook in writing in the ledger.
 
 ## Terms position (unchanged)
 
@@ -60,7 +60,7 @@ Check each item before starting. Stop and tell the auditor if one fails.
 
 ## Start command
 
-The start script `~/market-data-run/start-engine.sh` (mode 700) replaces the old one. Write it exactly as below. It checks Node v22.23.2, checks that PostgreSQL is online, loads `~/market-data-run/engine.env`, prints the UTC start time, runs the engine under `systemd-inhibit`, and sends the engine's output to a new log file `~/market-data-run/engine-<timestamp>.log` through a `tee` that ignores Ctrl-c. The old script piped the engine into `tee`, and Ctrl-c killed `tee` with the engine, so the engine's `signal` and `stopped` lines were lost. In a test with a dummy engine the old form lost both lines and the new form kept them; this has not yet been run with the real engine.
+The start script `~/market-data-run/start-engine.sh` (mode 700) replaces the old one. Write it exactly as below. It checks Node v22.23.2, checks that PostgreSQL is online, loads `~/market-data-run/engine.env`, prints the UTC start time, runs the engine under `systemd-inhibit`, and sends the engine's output to a new log file `~/market-data-run/engine-<timestamp>.log` through a `tee` that runs in its own session (`setsid`), so the terminal's Ctrl-c does not reach it. The first script piped the engine into `tee`, and Ctrl-c killed `tee` with the engine, so the engine's `signal` and `stopped` lines were lost. The revision 6 form (`trap '' INT` before `exec tee`) also failed with a dummy engine on the user's host (bash 5.3.15): with one Ctrl-c it exited with code 1 and wrote no line. The `setsid` form passed with the dummy on the user's host, with and without `systemd-inhibit`. With the real engine and no pipe the engine stops cleanly (`signal`, `stopped`, exit 0). The `setsid` script has not yet been run with the real engine. After writing the script, check that the file on disk is the new one: `grep -c 'setsid tee' ~/market-data-run/start-engine.sh` must print 1, and `grep -c '| tee' ~/market-data-run/start-engine.sh` must print 0.
 
 ```
 cat > ~/market-data-run/start-engine.sh <<'EOF'
@@ -75,7 +75,7 @@ set -a
 set +a
 LOG=~/market-data-run/engine-$(date +%Y%m%dT%H%M%S).log
 date -u +%Y-%m-%dT%H:%M:%SZ
-systemd-inhibit --what=sleep:idle:handle-lid-switch --why="market data run" node dist/apps/market-data/src/main.js > >(trap '' INT; exec tee -a "$LOG") 2>&1
+systemd-inhibit --what=sleep:idle:handle-lid-switch --why="market data run" node dist/apps/market-data/src/main.js > >(trap '' INT; exec setsid tee -a "$LOG") 2>&1
 code=$?
 sleep 1
 echo "engine exit code: $code"
@@ -83,7 +83,7 @@ EOF
 chmod 700 ~/market-data-run/start-engine.sh
 ```
 
-Stop test, once, before the next real run: with the provider enabled, start the engine, wait about three minutes, press Ctrl-c once, and check that the exit code line prints 0 and that `tail -n 3` of the new log shows `signal` and `stopped`. If the lines are missing, tell the auditor before any real run.
+Stop test, before the next real run, and again after any change to the start script: with the provider enabled, start the engine, wait about three minutes (a `heartbeat` line must appear), press Ctrl-c once, type nothing else in the pane and wait ten seconds. The pane must print `signal`, `stopped` and `engine exit code: 0`, and `tail -n 3` of the new log must show `signal` and `stopped`. Disable the provider again afterwards. If the lines are missing or the exit code is not 0, tell the auditor before any real run. Never type a command into the pane while the engine runs.
 
 Start a real run:
 
@@ -107,6 +107,7 @@ Use your own owner or admin database login for the `psql` commands. Replace the 
 tail -n 20 "$(ls -t ~/market-data-run/engine-*.log | head -1)"
 grep -ah '"event":"session"' ~/market-data-run/engine-*.log | grep -o '"reason":"[A-Z_]*"' | sort | uniq -c
 psql "$OWNER_DATABASE_URL" -c "select availability, evaluated_at from platform.market_data_effective_state"
+psql "$OWNER_DATABASE_URL" -c "select reason_code, sum(rejected_count) from platform.market_data_quality_buckets where bucket_started_at >= '<RUN_START>' group by 1 order by 2 desc"
 psql "$OWNER_DATABASE_URL" -c "select count(*), min(received_at), max(received_at) from platform.market_data_observations where received_at >= '<RUN_START>'"
 psql "$OWNER_DATABASE_URL" -c "select decision, reason_code, count(*) from platform.market_data_quality_events where ingested_at >= '<RUN_START>' group by 1, 2 order by 3 desc"
 psql "$OWNER_DATABASE_URL" -c "select h.reason_code, h.id from platform.market_data_halts h left join platform.market_data_halt_resolutions r on r.halt_id = h.id where r.id is null"
@@ -118,7 +119,7 @@ About 70 seconds after start, a line with `"event":"heartbeat"` must appear. If 
 
 ## What the engine records about heartbeats
 
-The engine logs a `session` line for reconnects, failed attempts, queue and persistence recoveries and remediation. The reason is `HEARTBEAT_TIMEOUT`, `HEARTBEAT_GAP`, `QUEUE_OVERFLOW`, `PERSISTENCE_TIMEOUT`, `NETWORK`, `PERSISTENCE`, `CONFIGURATION` or `REMEDIATION_REQUIRED`.
+The engine logs a `session` line for reconnects, failed attempts, queue and persistence recoveries and remediation. The reason is `HEARTBEAT_TIMEOUT`, `HEARTBEAT_GAP`, `QUEUE_OVERFLOW`, `PERSISTENCE_TIMEOUT`, `NETWORK`, `PERSISTENCE`, `TRANSITION_FAILED`, `REST`, `CONFIGURATION` or `REMEDIATION_REQUIRED`. `TRANSITION_FAILED` means the write of a persistence-recovery state transition failed; the episode's own `PERSISTENCE` line is still logged.
 It also logs a `heartbeat` line about every 60 seconds for each instrument. The line holds `instrumentId`, `intervals` (how many heartbeat gaps the window measured), `maxIntervalMs` (the longest gap in the window), `windowMs` (the real window length) and `correlationId`. It holds no price, size or trade id. The window restarts after every reconnect, so a gap that ends in a reconnect shows up as a `HEARTBEAT_TIMEOUT` line, not in a `heartbeat` line. The timeout is 5,000 ms, so no gap above 5,000 ms can appear in a `heartbeat` line.
 
 ```
@@ -159,6 +160,8 @@ psql "$OWNER_DATABASE_URL" -c "select received_at as before_gap, next_at as afte
 
 - The charger came loose or failed repeatedly and caused most power losses. Replace or repair the charger or its jack before a long run. The battery is dead, so any loss of mains power stops the machine.
 - A log that ended in a power cut can contain zero bytes at its end. Use `grep -a` on logs, because plain `grep` reports 'binary file matches' and skips their lines.
+- The `last_match` fix (commit `447dd4a`) removed the `MALFORMED` rejects that Coinbase's first `last_match` frame on every subscribe used to cause. In the check of 2026-11-29 there were no `MALFORMED` and no `MALFORMED_PAYLOAD_THRESHOLD` buckets. The open one-minute bucket is lost when the engine stops uncleanly. `MALFORMED` counts from before and after the fix are not comparable.
+- The stop test of revision 6 failed on the user's host; see the status paragraph. Press Ctrl-c once and wait.
 - The provider row in the database stays disabled between runs. Enable it only for a run: `update platform.providers set enabled = true where id = '<MARKET_DATA_PROVIDER_ID>'`, and set it back to false afterwards.
 - The disk is a spinning laptop drive. At busy feed rates (30 to 43 observations per second) the engine hit its queue limit and recovered 114 times. This is recorded as an open finding.
 
@@ -172,4 +175,4 @@ psql "$OWNER_DATABASE_URL" -c "select received_at as before_gap, next_at as afte
 
 ## Evidence to record after the run
 
-Send the auditor: window start and end in UTC and the uptime of each segment; number of restarts and each outage's start, end and length; connection and reconnect counts by `session` reason; number of `HEARTBEAT_TIMEOUT` and `HEARTBEAT_GAP` events; the number of `heartbeat` summary lines; number of halts with reason codes; the five longest heartbeat gaps from the `heartbeat` lines and the five longest gaps between observations; the effective-state check after a controlled stop; the exit code of each engine run; the disk used. The user decides any change to the 5,000 ms heartbeat timeout.
+Send the auditor: window start and end in UTC and the uptime of each segment; number of restarts and each outage's start, end and length; connection and reconnect counts by `session` reason; number of `HEARTBEAT_TIMEOUT` and `HEARTBEAT_GAP` events; the number of `heartbeat` summary lines; number of halts with reason codes; the counts by `reason_code` from `platform.market_data_quality_buckets` for the run window (including `MALFORMED` and `MALFORMED_PAYLOAD_THRESHOLD`, which must be zero or explained); the five longest heartbeat gaps from the `heartbeat` lines and the five longest gaps between observations; the effective-state check after a controlled stop; the exit code of each engine run; the disk used. The user decides any change to the 5,000 ms heartbeat timeout.
