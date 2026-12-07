@@ -1405,6 +1405,164 @@ async function sessionTransitionFailureLogsTransitionFailedAndKeepsPersistenceEp
   );
   passed("sessionTransitionFailureLogsTransitionFailedAndKeepsPersistenceEpisodeLine");
 }
+function appendCount(value: { port: InMemoryPersistencePort }): number {
+  return value.port.calls.filter((call) => call.startsWith("append:")).length;
+}
+function tickerAt(index: number): Record<string, unknown> {
+  const micros = String(index).padStart(6, "0");
+  return ticker({ sequence: index, trade_id: index, time: `1970-01-01T00:00:00.${micros}Z` });
+}
+function heldGate(): { promise: Promise<void>; release(): void; fail(): void } {
+  let release = (): void => undefined;
+  let fail = (): void => undefined;
+  const promise = new Promise<void>((resolve, reject) => {
+    release = resolve;
+    fail = () => reject(new Error("late failure"));
+  });
+  promise.catch(() => undefined);
+  return { promise, release, fail };
+}
+function quietSnapshot(value: ReturnType<typeof setup>): string {
+  return JSON.stringify({
+    logs: value.logs,
+    events: value.events,
+    persistence: value.port.calls,
+    wire: value.wire.calls,
+    halts: value.port.haltRequests.length,
+    transitions: value.port.transitionRequests.length,
+    buckets: value.quality.pending().map((bucket) => `${bucket.reasonCode}|${bucket.instrumentId}|${bucket.count}`),
+  });
+}
+async function sessionQuiesceDropsLateFramesSilently(): Promise<void> {
+  const value = setup();
+  await value.session.connect();
+  const before = quietSnapshot(value);
+  value.session.quiesce();
+  value.wire.frame(ticker());
+  value.wire.frame(ticker({ best_ask: "1.00" }));
+  value.wire.frame({ nope: true });
+  await turns(8);
+  assert(appendCount(value) === 0 && value.port.haltRequests.length === 0, "Late frames reach no persistence call and no halt.");
+  assert(value.quality.pending().length === 0, "Late frames add no quality bucket.");
+  assert(value.logs.length === 0 && value.events.length === 0, "Late frames add no log line and no circuit event.");
+  assert(quietSnapshot(value) === before, "Late frames change nothing observable.");
+  value.wire.closed();
+  await turns(8);
+  assert(reasonCount(value, "NETWORK") === 0, "The wire closing after quiesce adds no network line.");
+  assert(quietSnapshot(value) === before, "The wire closing after quiesce adds no log line and no circuit event.");
+  passed("sessionQuiesceDropsLateFramesSilently");
+}
+async function sessionQuiesceDropsQueuedObservationsAndKeepsTheInFlightWrite(): Promise<void> {
+  const value = setup();
+  await value.session.connect();
+  const held = heldGate();
+  value.port.appendGate = held.promise;
+  for (let index = 1; index <= 3; index += 1) value.wire.frame(tickerAt(index));
+  await turns(8);
+  value.session.quiesce();
+  held.release();
+  await turns(8);
+  assert(appendCount(value) === 1, "Only the write already in flight completes; queued observations are dropped.");
+  assert(value.logs.length === 0, "Dropping the queue logs no recovery line.");
+  assert(value.port.transitionRequests.length === 0, "Dropping the queue requests no state transition.");
+  passed("sessionQuiesceDropsQueuedObservationsAndKeepsTheInFlightWrite");
+}
+async function sessionQuiesceIgnoresAStaleInFlightFailure(): Promise<void> {
+  const value = setup();
+  await value.session.connect();
+  const held = heldGate();
+  value.port.appendGate = held.promise;
+  value.wire.frame(ticker());
+  await turns(8);
+  value.session.quiesce();
+  held.fail();
+  await turns(8);
+  for (const reason of ["PERSISTENCE_TIMEOUT", "PERSISTENCE", "TRANSITION_FAILED"])
+    assert(reasonCount(value, reason) === 0, `A stale in-flight failure after quiesce logs no ${reason} line.`);
+  assert(value.logs.length === 0 && value.port.transitionRequests.length === 0, "A stale failure logs nothing and transitions nothing.");
+  passed("sessionQuiesceIgnoresAStaleInFlightFailure");
+}
+async function sessionQuiesceIsIdempotentAndSafeBeforeConnect(): Promise<void> {
+  const early = setup();
+  early.session.quiesce();
+  early.session.quiesce();
+  await early.session.connect();
+  early.wire.frame(ticker());
+  early.wire.frame(ticker({ best_ask: "1.00" }));
+  await turns(8);
+  assert(appendCount(early) === 0 && early.port.haltRequests.length === 0, "Frames after a connect that follows quiesce are dropped.");
+  assert(early.logs.length === 0, "Quiesce before connect leaves the log empty.");
+  const late = setup();
+  await late.session.connect();
+  late.session.quiesce();
+  late.session.quiesce();
+  late.wire.frame(ticker());
+  await turns(8);
+  assert(appendCount(late) === 0 && late.logs.length === 0, "A second quiesce keeps frames dropped.");
+  const control = setup();
+  await control.session.connect();
+  control.wire.frame(ticker());
+  await turns(8);
+  assert(appendCount(control) === 1, "A session that is never quiesced still persists a valid ticker.");
+  passed("sessionQuiesceIsIdempotentAndSafeBeforeConnect");
+}
+async function sessionQuiesceTouchesNeitherCircuitNorTransport(): Promise<void> {
+  const value = setup();
+  await value.session.connect();
+  const before = quietSnapshot(value);
+  const opens = value.wire.opens;
+  value.session.quiesce();
+  assert(value.wire.calls.filter((call) => call === "close").length === 0, "Quiesce does not close the wire.");
+  assert(value.events.length === 0 && value.logs.length === 0, "Quiesce records no circuit event and no log line.");
+  assert(quietSnapshot(value) === before, "Quiesce changes nothing observable.");
+  value.wire.frame(ticker());
+  await turns(8);
+  assert(appendCount(value) === 0, "Quiesce does take effect: a valid ticker sent afterwards is dropped.");
+  value.scheduler.advanceTo(60000);
+  await turns(8);
+  assert(value.wire.opens === opens, "No second connection opens after quiesce.");
+  assert(quietSnapshot(value) === before, "Advancing the scheduler after quiesce changes nothing observable.");
+  passed("sessionQuiesceTouchesNeitherCircuitNorTransport");
+}
+async function sessionQuiesceHoldsWhileAConnectIsInProgress(): Promise<void> {
+  const value = setup();
+  const held = heldGate();
+  value.rest.getProduct = async (productId) => {
+    value.ordered.push(`rest:${productId}`);
+    await held.promise;
+    return { status: 200, body: product(productId) as never };
+  };
+  const pending = value.session.connect();
+  await turns(8);
+  assert(value.wire.opens === 0, "The connect is still waiting for the product assertion.");
+  value.session.quiesce();
+  held.release();
+  await pending;
+  await turns(8);
+  assert(value.wire.calls.filter((call) => call.startsWith("subscribe:")).length === 0, "A quiesced late open subscribes to nothing.");
+  value.wire.frame(ticker());
+  value.wire.frame(ticker({ best_ask: "1.00" }));
+  await turns(8);
+  assert(appendCount(value) === 0 && value.port.haltRequests.length === 0, "Frames after the late open are dropped.");
+  assert(value.logs.length === 0, "The late open and its dropped frames log nothing.");
+  passed("sessionQuiesceHoldsWhileAConnectIsInProgress");
+}
+async function sessionQuiesceIgnoresLateTransportFailures(): Promise<void> {
+  const value = setup();
+  await value.session.connect();
+  const before = quietSnapshot(value);
+  value.session.quiesce();
+  value.wire.fail("NETWORK");
+  value.wire.fail("RATE_LIMIT", "2");
+  value.wire.fail("TLS");
+  await turns(8);
+  assert(quietSnapshot(value) === before, "Transport failures reported after quiesce change nothing observable.");
+  assert(value.logs.length === 0 && value.events.length === 0, "Transport failures after quiesce add no log line and no circuit event.");
+  value.scheduler.advanceTo(60000);
+  await turns(8);
+  assert(quietSnapshot(value) === before, "No reconnect or blocked timer was scheduled by a failure after quiesce.");
+  passed("sessionQuiesceIgnoresLateTransportFailures");
+}
 void (async () => {
   await sessionReconnectsInOrderRestThenSocketThenSubscribe();
   await sessionSubscribesToPublicChannelsOnly();
@@ -1451,4 +1609,11 @@ void (async () => {
   await sessionThresholdRecordsExactlyOneThresholdBucketCount();
   await sessionNonThresholdRejectsRecordNoThresholdBucket();
   await sessionTransitionFailureLogsTransitionFailedAndKeepsPersistenceEpisodeLine();
+  await sessionQuiesceDropsLateFramesSilently();
+  await sessionQuiesceDropsQueuedObservationsAndKeepsTheInFlightWrite();
+  await sessionQuiesceIgnoresAStaleInFlightFailure();
+  await sessionQuiesceIsIdempotentAndSafeBeforeConnect();
+  await sessionQuiesceTouchesNeitherCircuitNorTransport();
+  await sessionQuiesceHoldsWhileAConnectIsInProgress();
+  await sessionQuiesceIgnoresLateTransportFailures();
 })();

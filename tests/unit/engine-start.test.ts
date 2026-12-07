@@ -1,5 +1,11 @@
+import type { AdvisoryLock } from "../../apps/market-data/src/advisory-lock";
+import type { WireTransport } from "../../apps/market-data/src/coinbase/ws-client";
 import { heartbeatLogEntry, MarketDataEngine, type EngineOptions } from "../../apps/market-data/src/engine";
+import { GuardedPersistence, StoppableTransport, TrackingScheduler } from "../../apps/market-data/src/engine-guards";
+import type { PersistencePort } from "../../apps/market-data/src/ports";
+import { QualityAggregator } from "../../apps/market-data/src/quality-aggregator";
 import { TermsGateError } from "../../apps/market-data/src/terms-gate";
+import { FakeClock, FakeScheduler } from "./support/market-data-fakes";
 import { assert } from "./support/market-data-wire-helpers";
 
 function forbidden(name: string): never {
@@ -70,6 +76,75 @@ function unitHeartbeatLogEntryCarriesOnlySafeFields(): void {
   console.log("unitHeartbeatLogEntryCarriesOnlySafeFields");
 }
 
+type EngineConstructor = new (...args: unknown[]) => MarketDataEngine;
+
+async function unitShutdownQuiescesTheSessionBeforeTransportAndPersistenceStop(): Promise<void> {
+  const order: string[] = [];
+  let quiesced = false;
+  const inner: PersistencePort = {
+    appendObservation: () => Promise.reject(new Error("unused")),
+    openHalt: async () => {
+      order.push("persistence.openHalt");
+      return "halt";
+    },
+    transitionState: () => Promise.reject(new Error("unused")),
+    appendQualityBucket: () => Promise.reject(new Error("unused")),
+  };
+  const guarded = new GuardedPersistence(inner);
+  const wire: WireTransport = {
+    open: () => undefined,
+    subscribe: () => undefined,
+    close: () => {
+      order.push(`wire.close:quiesced=${quiesced}`);
+    },
+  };
+  const session = {
+    quiesce: (): void => {
+      quiesced = true;
+      order.push("quiesce");
+      guarded
+        .openHalt({
+          providerId: "coinbase",
+          instrumentId: "btc",
+          reasonCode: "LOCKED_OR_CROSSED",
+          eventAtUs: null,
+          tradeId: null,
+          providerSequence: null,
+          candidatePrice: null,
+          candidateSize: null,
+          referencePrice: null,
+        })
+        .catch(() => undefined);
+    },
+  };
+  const clock = new FakeClock();
+  const scheduler = new FakeScheduler(clock);
+  const lock = {
+    release: async (): Promise<void> => {
+      order.push("lock.release");
+    },
+  } as unknown as AdvisoryLock;
+  const options = { log: (record: { event: string }) => order.push(`log:${record.event}`), scheduler } as unknown as EngineOptions;
+  const summary = { started: [], skipped: {}, humanHalted: [] };
+  const engine = new (MarketDataEngine as unknown as EngineConstructor)(
+    options,
+    lock,
+    new TrackingScheduler(scheduler),
+    new StoppableTransport(wire),
+    guarded,
+    new QualityAggregator(clock),
+    summary,
+    session,
+  );
+  await engine.stop();
+  assert(
+    JSON.stringify(order) ===
+      JSON.stringify(["quiesce", "persistence.openHalt", "wire.close:quiesced=true", "lock.release", "log:stopped"]),
+    `Shutdown must quiesce the session first, then stop the transport and persistence, then release the lock: ${order.join(",")}`,
+  );
+  console.log("unitShutdownQuiescesTheSessionBeforeTransportAndPersistenceStop");
+}
+
 let finished = false;
 
 process.on("exit", () => {
@@ -81,6 +156,8 @@ process.on("exit", () => {
 
 unitEngineStartRefusesBeforeAnyDatabaseOrLockUse().then(() => {
   unitHeartbeatLogEntryCarriesOnlySafeFields();
+  return unitShutdownQuiescesTheSessionBeforeTransportAndPersistenceStop();
+}).then(() => {
   finished = true;
 }).catch((error) => {
   console.error(error);

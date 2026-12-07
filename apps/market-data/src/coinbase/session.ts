@@ -159,6 +159,7 @@ export class CoinbaseSession {
   private connection = 0;
   private readonly heartbeats = new Map<string, HeartbeatWindow>();
   private terminal = true;
+  private quiesced = false;
   private persistenceEpisode = false;
   private readonly queue: PersistenceQueue<
     Parameters<PersistencePort["appendObservation"]>[0]
@@ -190,6 +191,10 @@ export class CoinbaseSession {
         failedAttempt: () => this.persistenceFailed(),
       },
     );
+  }
+  public quiesce(): void {
+    this.quiesced = true;
+    this.queue.discard();
   }
   public async connect(): Promise<void> {
     try {
@@ -279,7 +284,7 @@ export class CoinbaseSession {
     }
   }
   private live(connection: number): boolean {
-    return connection === this.connection && !this.terminal;
+    return !this.quiesced && connection === this.connection && !this.terminal;
   }
   private transportFailed(
     code: string,

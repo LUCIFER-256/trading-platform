@@ -108,6 +108,7 @@ export class MarketDataEngine {
     private readonly persistence: GuardedPersistence,
     private readonly quality: QualityAggregator,
     private readonly summaryValue: EngineStartupSummary,
+    private readonly session: { quiesce(): void },
   ) {}
 
   public static async start(options: EngineOptions): Promise<MarketDataEngine> {
@@ -199,7 +200,7 @@ export class MarketDataEngine {
       }),
       heartbeatLog: (record) => options.log(heartbeatLogEntry(record)),
     });
-    const engine = new MarketDataEngine(options, lock, tracking, transport, persistence, quality, summary);
+    const engine = new MarketDataEngine(options, lock, tracking, transport, persistence, quality, summary, session);
     engine.scheduleFlush();
     try {
       await session.connect();
@@ -222,6 +223,7 @@ export class MarketDataEngine {
   }
 
   private async shutdown(): Promise<void> {
+    this.session.quiesce();
     this.transport.stop();
     this.persistence.stop();
     const drained = await this.persistence.drain(STOP_DRAIN_MS, this.options.scheduler);
