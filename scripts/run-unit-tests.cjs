@@ -32,6 +32,10 @@ const tests = [
   "engine-main.test.js",
   "session-jump-reset.test.js",
   "sql-state.test.js",
+  "clear-halt-core.test.js",
+  "clear-halt-terminal.test.js",
+  "clear-halt-session.test.js",
+  "clear-halt-secrecy.test.js",
 ];
 
 for (const test of tests) {
