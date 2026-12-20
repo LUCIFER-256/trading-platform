@@ -1,6 +1,6 @@
-# API stack bring-up and halt-clear procedure (revision 1)
+# API stack bring-up and halt-clear procedure (revision 2)
 
-Status: DRAFT for the user's approval. Written by the auditor (AI #2). It closes finding F-2 once the user has run it.
+Status: revision 2, 2026-12-20, after the procedure was run on the user's host (ledger items 68 and 69). Written by the auditor (AI #2).
 
 Real market data is not committed, not pasted into an AI assistant, and not copied off the host. The clear tool shows halt prices on your own terminal only. Do not copy that output anywhere: no clipboard, no screenshot, no note, no chat. Evidence for the ledger is counts, reason codes and times only.
 
@@ -102,31 +102,55 @@ The reset that a clear creates expires 300 seconds after the clear. Do these in 
 
 `bash -c "set -a; . ~/market-data-run/engine.env; set +a; sudo -u postgres psql -d \"\${DATABASE_URL##*/}\" -v pid=\"\$MARKET_DATA_PROVIDER_ID\" <<< \"update platform.providers set enabled = true where id = :'pid'; select provider_code, enabled from platform.providers where id = :'pid';\""`
 
-2. Start the API (Part A step 8) and the container (step 9), then `verify`. Use tmux windows `api` and `nginx` as before.
+2. Start the API in a detached tmux session, then the container, then `verify` (it must report 204 with the certificate verified):
+
+`tmux new-session -d -s api "~/market-data-run/api-stack.sh start-api"`
+
+`~/market-data-run/api-stack.sh start-nginx`
+
+`~/market-data-run/api-stack.sh verify`
+
+Run `sudo -v` first and run the commands one at a time: a line pasted after a `sudo` command is swallowed by the password prompt.
+
+2b. Prepare the engine window now, before any clear. It types the start command without pressing Enter, so that starting the engine after the clear is one short command and cannot be missed:
+
+`tmux new-session -d -s eng; tmux send-keys -t eng '~/market-data-run/start-engine.sh'`
+
+Never run `start-engine.sh` in your own shell, and do not attach to the `eng` session: a stray Ctrl-C stops the engine. Look at it with `tmux capture-pane -t eng -p | tail -6` and stop it with `tmux send-keys -t eng C-c`.
 
 3. In a third tmux window (`tmux new -s clear`), list the open halts. This shows halt id, instrument id, reason, opened time and age, and no prices. Do not paste it anywhere:
 
 `bash -c 'source ~/.config/nvm/nvm.sh && nvm use 22.23.2 >/dev/null && set -a && . ~/market-data-run/operator.env && set +a && cd ~/trading-platform && npm run --silent market-data:list-halts'`
 
-4. Clear a halt. The tool shows each halt's candidate and reference price and its age. A halt older than 15 minutes gets this warning: "This candidate is old. After a clear the first accepted tick must be within the reset tolerance of it, or a new halt opens; expect to clear again." Compare the candidate with an independent current source (for example the Coinbase app) and clear only if you accept it. It asks, in this order: the halt id, the candidate price (type it exactly as shown), a reason without prices, `yes`, the `SUPER_ADMIN` user code and the password (nothing is shown as you type). On success it prints one line with `cleared_halt_id`, `resolution_id`, `instrument_id` and `reset_expires_at`, logs the session out and tells you when the reset expires:
+4. Clear a halt. The tool shows each halt's candidate and reference price and its age. A halt older than 15 minutes gets this warning: "This candidate is old. After a clear the first accepted tick must be within the reset tolerance of it, or a new halt opens; expect to clear again." Compare the candidate with an independent current source (for example the Coinbase app) and clear only if you accept it. If the halt is hours or days old, its candidate is stale and this clear is a throwaway (see step 5): do it quickly, and do the comparison on the clear that follows, whose candidate is current and is the one that will hold. It asks, in this order: the halt id, the candidate price (type it exactly as shown), a reason without prices, `yes`, the `SUPER_ADMIN` user code and the password (nothing is shown as you type). On success it prints one line with `cleared_halt_id`, `resolution_id`, `instrument_id` and `reset_expires_at`, logs the session out and tells you when the reset expires:
 
 `bash -c 'source ~/.config/nvm/nvm.sh && nvm use 22.23.2 >/dev/null && set -a && . ~/market-data-run/operator.env && set +a && cd ~/trading-platform && npm run --silent market-data:clear-halt'`
 
+Type each answer on its own and press Enter; do not paste several answers at once, because a pasted line lands in whichever prompt is open. Never paste any part of this screen into an assistant, a chat or a note: it shows the halt's prices. If you need to report a result, paste only the last one or two lines after the `SUPER_ADMIN password:` prompt.
+
 Do not press Ctrl-C after you have typed the password until the tool prints its result. If you did, run the list command: if the halt is still listed it was not cleared.
 
-5. Start the engine at once in its own window, as in the stop-test procedure:
+5. Start the engine at once, inside the five-minute window, by pressing Enter in the prepared window (2b):
 
-`~/market-data-run/start-engine.sh`
+`tmux send-keys -t eng Enter`
 
-It must print `running` and no `fatal`. The first accepted price must be within 1% of the candidate you typed. If the market has moved since, a new halt opens within seconds and the engine keeps running with the instrument halted. Then stop the engine (Ctrl-C) and repeat steps 3 to 5 with the new halt: the candidate is now current, so the second clear normally holds. The halt that has been open since 2026-12-07 is days old, so expect two clears.
+If the engine is started after the reset has expired, the first price is compared with the old reference, a new halt opens within two seconds and the clear was wasted (this happened on 2026-12-16).
+
+It must print `running` and no `fatal`. The first accepted price must be within 1% of the candidate you typed. If the market has moved since, a new halt opens within seconds and the engine keeps running with the instrument halted. Then stop the engine (`tmux send-keys -t eng C-c`), prepare the window again (2b; if the old window is still there, `tmux kill-session -t eng` first) and repeat steps 3 to 5 with the new halt: the candidate is now current, so the second clear normally holds. A halt that is more than a few minutes old always needs two clears: the first is a throwaway to get a current candidate, the second is the one that holds. On 2026-12-20 this took about ten minutes.
 
 6. When you are done, put the system back in its resting state. Stop the engine (Ctrl-C in its window), then:
 
 `bash -c "set -a; . ~/market-data-run/engine.env; set +a; sudo -u postgres psql -d \"\${DATABASE_URL##*/}\" -v pid=\"\$MARKET_DATA_PROVIDER_ID\" <<< \"update platform.providers set enabled = false where id = :'pid'; select provider_code, enabled from platform.providers where id = :'pid';\""`
 
-The result must show `f`. Then stop the container, and stop the API with Ctrl-C in its window:
+The result must show `f` (check it with a read-only `select` afterwards if you ran `clear` first, because `clear` removes the output). Then stop the container and the two tmux sessions:
 
 `~/market-data-run/api-stack.sh stop-nginx`
+
+`tmux kill-session -t api; tmux kill-session -t eng`
+
+Check that nothing is left running. This must print nothing:
+
+`pgrep -fa "http-server.js|market-data|nginx" | cut -c1-80; sudo docker ps --format '{{.Names}}'`
 
 7. Remove the prices from the screen and the scrollback in the window where you cleared, and from tmux:
 
